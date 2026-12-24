@@ -26,13 +26,17 @@ mod bangumi_plugin {
 
     #[on_event(OnMetadataLocalTreeReady({ r#type: vec!["Anime".into()], ..Default::default() }))]
     fn handle_metadata_local_ready(
-        _data: OnMetadataLocalTreeReadyEventContext,
+        data: OnMetadataLocalTreeReadyEventContext,
         metadata_view: MetadataView,
         path_mapping_view: PathMappingView,
         tag_view: TagView,
     ) -> host_notifier::PluginResult {
-        log::info!("metadata local tree ready, enriching");
-        rebuild_metadata_tree(metadata_view, path_mapping_view, tag_view);
+        log::info!(
+            "metadata local tree ready, mode={:?}, dirty={}",
+            data.scan_mode,
+            data.dirty_handles.len()
+        );
+        rebuild_metadata_tree(metadata_view, path_mapping_view, tag_view, &data);
         host_notifier::PluginResult::Ok
     }
 

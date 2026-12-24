@@ -21,6 +21,17 @@ fn find_child_by_name(view: &MetadataView, parent_id: u64, name: &str) -> Option
         .find(|&child| view.name(&MetadataQuery::Id(child)).as_deref() == Some(name))
 }
 
+fn find_or_create_child(view: &MetadataView, parent_id: u64, name: &str) -> Option<u64> {
+    if let Some(existing) = find_child_by_name(view, parent_id, name) {
+        return Some(existing);
+    }
+    view.create_node(&MetadataQuery::Id(parent_id), name, MetadataType::Virtual)
+}
+
+fn mark_origin(view: &MetadataView, id: u64, origin: &str) {
+    view.modify(&MetadataQuery::Id(id), "origin", &origin.to_string());
+}
+
 fn preferred_image(images: &Option<bangumi::PersonImages>) -> Option<String> {
     images
         .as_ref()
@@ -51,18 +62,11 @@ pub fn enrich_cast(view: MetadataView, path: &PathMappingView, parent_id: u64, s
             _ => return,
         },
     };
+    mark_origin(&view, cast_container, "bangumi:cast");
 
     for character in characters {
-        let node = match view
-            .create_node(
-                &MetadataQuery::Id(cast_container),
-                &character.name,
-                MetadataType::Virtual,
-            )
-            .map(MetadataQuery::Id)
-        {
-            Some(MetadataQuery::Id(rid)) => rid,
-            _ => continue,
+        let Some(node) = find_or_create_child(&view, cast_container, &character.name) else {
+            continue;
         };
         if let Some(summary) = &character.summary
             && !summary.is_empty()
@@ -106,18 +110,11 @@ pub fn enrich_staff(view: MetadataView, path: &PathMappingView, parent_id: u64, 
             _ => return,
         },
     };
+    mark_origin(&view, staff_container, "bangumi:staff");
 
     for person in persons {
-        let node = match view
-            .create_node(
-                &MetadataQuery::Id(staff_container),
-                &person.name,
-                MetadataType::Virtual,
-            )
-            .map(MetadataQuery::Id)
-        {
-            Some(MetadataQuery::Id(rid)) => rid,
-            _ => continue,
+        let Some(node) = find_or_create_child(&view, staff_container, &person.name) else {
+            continue;
         };
         let cover = preferred_image(&person.images);
         view.write_extend(&MetadataQuery::Id(node), BangumiStaff { id: person.id });

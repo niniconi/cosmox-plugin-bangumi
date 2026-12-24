@@ -5,7 +5,10 @@
 //! cloned internally (a view only holds a single handle reference, so
 //! cloning is cheap). All errors are logged, never silently ignored.
 
+use std::collections::HashSet;
+
 use cosmox_api::api::bindings::cosmox::plugin::context::MetadataQuery;
+use cosmox_api::event::payloads::OnMetadataLocalTreeReadyEventContext;
 use cosmox_api::handle::{MetadataView, PathMappingView, TagView};
 use cosmox_plugin_anime::anime::define::{Anime, Season};
 
@@ -165,13 +168,27 @@ fn find_season_subject(
 
 /// Enrich one `Season N` node: resolve its Bangumi subject, fetch its
 /// episodes, and annotate every episode file inside it.
+fn subtree_has_dirty(view: &MetadataView, node: u64, dirty: &HashSet<u64>) -> bool {
+    if dirty.contains(&node) {
+        return true;
+    }
+    view.children(&MetadataQuery::Id(node))
+        .into_iter()
+        .any(|child| subtree_has_dirty(view, child, dirty))
+}
+
 pub fn season_metadata(
     view: MetadataView,
     path: &PathMappingView,
     season_id: u64,
     series_subject: &bangumi::Subject,
     series_name: &str,
+    dirty: &HashSet<u64>,
 ) {
+    if !subtree_has_dirty(&view, season_id, dirty) {
+        return;
+    }
+    let season_dirty = dirty.contains(&season_id);
     let name = view.name(&MetadataQuery::Id(season_id)).unwrap_or_default();
     let season = name
         .trim()
@@ -184,7 +201,14 @@ pub fn season_metadata(
     };
     log::info!("processing season {season} of {series_name}");
 
-    let Some(subject) = find_season_subject(series_subject, series_name, season) else {
+    let subject = if season_dirty {
+        find_season_subject(series_subject, series_name, season)
+    } else {
+        view.read_extend::<BangumiSeason>(&MetadataQuery::Id(season_id))
+            .and_then(|s| bangumi::get_subject(s.id).ok())
+            .or_else(|| find_season_subject(series_subject, series_name, season))
+    };
+    let Some(subject) = subject else {
         log::warn!("no subject found for {series_name} season {season}");
         return;
     };
@@ -194,19 +218,21 @@ pub fn season_metadata(
         subject.name
     );
 
-    let season_data = Season {
-        season_number: Some(season),
-    };
-    if let Some(summary) = &subject.summary {
-        view.modify(&MetadataQuery::Id(season_id), "description", summary);
+    if season_dirty {
+        let season_data = Season {
+            season_number: Some(season),
+        };
+        if let Some(summary) = &subject.summary {
+            view.modify(&MetadataQuery::Id(season_id), "description", summary);
+        }
+        view.write_extend(&MetadataQuery::Id(season_id), season_data);
+        view.write_extend(
+            &MetadataQuery::Id(season_id),
+            BangumiSeason { id: subject.id },
+        );
+        enrich_cast(view.clone(), path, season_id, subject.id);
+        enrich_staff(view.clone(), path, season_id, subject.id);
     }
-    view.write_extend(&MetadataQuery::Id(season_id), season_data);
-    view.write_extend(
-        &MetadataQuery::Id(season_id),
-        BangumiSeason { id: subject.id },
-    );
-    enrich_cast(view.clone(), path, season_id, subject.id);
-    enrich_staff(view.clone(), path, season_id, subject.id);
 
     let episodes = match bangumi::get_episodes(subject.id, 0) {
         Ok(eps) => eps,
@@ -223,21 +249,40 @@ pub fn season_metadata(
         files.len()
     );
     for (file_id, episode_number) in files {
-        enrich_episode(view.clone(), file_id, episode_number, &episodes);
+        if dirty.contains(&file_id) {
+            enrich_episode(view.clone(), file_id, episode_number, &episodes);
+        }
     }
 }
 
 /// Enrich one series node: search Bangumi, write series metadata, then
 /// recurse into its `Season N` children.
-pub fn rebuild_series(view: MetadataView, path: &PathMappingView, tags: &TagView, node: u64) {
+pub fn rebuild_series(
+    view: MetadataView,
+    path: &PathMappingView,
+    tags: &TagView,
+    node: u64,
+    dirty: &HashSet<u64>,
+) {
+    if !subtree_has_dirty(&view, node, dirty) {
+        return;
+    }
+    let series_dirty = dirty.contains(&node);
     let Some(name) = view.name(&MetadataQuery::Id(node)) else {
         log::warn!("cannot read name of node {node}, skip");
         return;
     };
-    log::info!("processing series {name}");
+    log::info!("processing series {name} (dirty={series_dirty})");
     log::debug!("search keyword = '{name}'");
 
-    let Some(subject) = search_anime(&name) else {
+    let subject = if series_dirty {
+        search_anime(&name)
+    } else {
+        view.read_extend::<BangumiAnime>(&MetadataQuery::Id(node))
+            .and_then(|s| bangumi::get_subject(s.id).ok())
+            .or_else(|| search_anime(&name))
+    };
+    let Some(subject) = subject else {
         log::warn!("no subject found for {name}");
         return;
     };
@@ -247,9 +292,11 @@ pub fn rebuild_series(view: MetadataView, path: &PathMappingView, tags: &TagView
         subject.name,
         subject.name_cn
     );
-    apply_subject_metadata(view.clone(), path, tags, node, &subject);
-    enrich_cast(view.clone(), path, node, subject.id);
-    enrich_staff(view.clone(), path, node, subject.id);
+    if series_dirty {
+        apply_subject_metadata(view.clone(), path, tags, node, &subject);
+        enrich_cast(view.clone(), path, node, subject.id);
+        enrich_staff(view.clone(), path, node, subject.id);
+    }
 
     let season_children = view.children(&MetadataQuery::Id(node));
     log::debug!(
@@ -257,15 +304,30 @@ pub fn rebuild_series(view: MetadataView, path: &PathMappingView, tags: &TagView
         season_children.len()
     );
     for child in season_children {
-        season_metadata(view.clone(), path, child, &subject, &name);
+        season_metadata(view.clone(), path, child, &subject, &name, dirty);
     }
 }
 
-pub fn rebuild_metadata_tree(view: MetadataView, path: PathMappingView, tags: TagView) {
+pub fn rebuild_metadata_tree(
+    view: MetadataView,
+    path: PathMappingView,
+    tags: TagView,
+    data: &OnMetadataLocalTreeReadyEventContext,
+) {
+    if data.dirty_handles.is_empty() {
+        log::info!("no dirty handles; skipping bangumi scrape");
+        return;
+    }
+    let dirty: HashSet<u64> = data.dirty_handles.iter().copied().collect();
     let roots = view.children(&MetadataQuery::Id(0));
     log::info!("rebuild_metadata_tree: {} root nodes", roots.len());
     for child in roots {
-        rebuild_series(view.clone(), &path, &tags, child);
+        let name = view.name(&MetadataQuery::Id(child)).unwrap_or_default();
+        if matches!(name.as_str(), "unknown" | "Cast" | "Staff" | "extras") {
+            log::debug!("skip root container '{name}'");
+            continue;
+        }
+        rebuild_series(view.clone(), &path, &tags, child, &dirty);
     }
     log::info!("rebuild_metadata_tree finished");
 }
