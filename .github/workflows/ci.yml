@@ -23,8 +23,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt
       - name: check formatting
@@ -40,8 +40,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       - name: Run clippy action
