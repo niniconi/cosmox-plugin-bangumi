@@ -1,10 +1,10 @@
 use url::{Position, Url};
-use wasi::{
+use wasip3::{
     http::{
-        outgoing_handler,
-        types::{Fields, Method, OutgoingBody, OutgoingRequest, Scheme},
+        client,
+        types::{Fields, Method, Request, Response, Scheme},
     },
-    io::streams::StreamError,
+    wit_bindgen, wit_future, wit_stream,
 };
 
 use serde::{Deserialize, Serialize};
@@ -209,7 +209,7 @@ pub fn send_request(method: Method, url: &str, payload: Option<&str>) -> Result<
         &url[Position::BeforePath..]
     );
 
-    log::trace!("send http request (WASI Preview 2 Client)...");
+    log::trace!("send http request (WASI 0.3 Client)...");
 
     let headers = Fields::new();
     set_header(
@@ -238,119 +238,88 @@ pub fn send_request(method: Method, url: &str, payload: Option<&str>) -> Result<
         }
     }
 
-    log::trace!(
-        "send headers => \n{:#?}",
-        headers
-            .entries()
-            .iter()
-            .map(|(key, value)| format!("{key}:{}", String::from_utf8_lossy(value)))
-            .collect::<Vec<_>>()
-    );
+    let payload = payload.map(|p| p.as_bytes().to_vec());
+    let (status, response_data) = wit_bindgen::block_on(async move {
+        let (body_tx, body_rx) = if payload.is_some() {
+            let (tx, rx) = wit_stream::new();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let (trailers_tx, trailers_rx) = wit_future::new(|| Ok(None));
+        let (request, _request_result) = Request::new(headers, body_rx, trailers_rx, None);
 
-    let request = OutgoingRequest::new(headers);
-
-    request.set_method(&method).map_err(|_| {
-        log::warn!("send_request: set method {method:?} failed");
-        "set method failed".to_string()
-    })?;
-    request.set_scheme(Some(&Scheme::Https)).map_err(|_| {
-        log::warn!("send_request: set scheme https failed");
-        "set scheme failed".to_string()
-    })?;
-    request.set_authority(url.host_str()).map_err(|_| {
-        log::warn!("send_request: set authority {:?} failed", url.host_str());
-        "set authority failed".to_string()
-    })?;
-    request
-        .set_path_with_query(Some(&url[Position::BeforePath..]))
-        .map_err(|_| {
-            log::warn!(
-                "send_request: set path_with_query {:?} failed",
-                &url[Position::BeforePath..]
-            );
-            "set path failed".to_string()
+        request.set_method(&method).map_err(|()| {
+            log::warn!("send_request: set method {method:?} failed");
+            "set method failed".to_string()
         })?;
-
-    let request_body = request.body().map_err(|e| {
-        log::warn!("send_request: get outgoing body failed: {e:?}");
-        format!("get body failed: {e:?}")
-    })?;
-
-    if let Some(payload) = payload {
-        let stream = request_body.write().map_err(|e| {
-            log::warn!("send_request: open body stream failed: {e:?}");
-            format!("open body stream failed: {e:?}")
+        request.set_scheme(Some(&Scheme::Https)).map_err(|()| {
+            log::warn!("send_request: set scheme https failed");
+            "set scheme failed".to_string()
         })?;
-        stream
-            .blocking_write_and_flush(payload.as_bytes())
-            .map_err(|e| {
-                log::warn!("send_request: write body failed: {e}");
-                format!("write body failed: {e}")
+        request.set_authority(url.host_str()).map_err(|()| {
+            log::warn!("send_request: set authority {:?} failed", url.host_str());
+            "set authority failed".to_string()
+        })?;
+        request
+            .set_path_with_query(Some(&url[Position::BeforePath..]))
+            .map_err(|()| {
+                log::warn!(
+                    "send_request: set path_with_query {:?} failed",
+                    &url[Position::BeforePath..]
+                );
+                "set path failed".to_string()
             })?;
-        log::trace!("send_request: body written ({} bytes)", payload.len());
-        drop(stream);
-    }
 
-    log::trace!("send_request: calling outgoing_handler::handle ...");
-    let future_response = outgoing_handler::handle(request, None).map_err(|e| {
-        log::warn!("send_request: outgoing_handler::handle failed: {e}");
-        format!("send request failed: {e}")
-    })?;
-    log::trace!("send_request: handle returned future_response");
-
-    OutgoingBody::finish(request_body, None).map_err(|e| {
-        log::warn!("send_request: finish outgoing body failed: {e:?}");
-        format!("finish outgoing body failed: {e:?}")
-    })?;
-    log::trace!("send_request: outgoing body finished");
-
-    let incoming_response = loop {
-        if let Some(result) = future_response.get() {
-            log::trace!("send_request: future_response ready");
-            break result
-                .map_err(|e| {
-                    log::warn!("send_request: http error code: {e:?}");
-                    format!("http error code: {e:?}")
-                })?
-                .map_err(|e| {
-                    log::warn!("send_request: request rejected: {e:?}");
-                    format!("request rejected: {e:?}")
-                })?;
-        }
-        future_response.subscribe().block();
-    };
-    log::trace!("send_request: got incoming_response");
-
-    let status = incoming_response.status();
-    log::debug!("send_request: recv status code: {status}");
-
-    let response_body = incoming_response.consume().map_err(|e| {
-        log::warn!("send_request: consume response body failed: {e:?}");
-        format!("consume response body failed: {e:?}")
-    })?;
-    let stream = response_body.stream().map_err(|e| {
-        log::warn!("send_request: open response stream failed: {e:?}");
-        format!("open response stream failed: {e:?}")
-    })?;
-
-    let mut response_data = Vec::new();
-
-    loop {
-        match stream.blocking_read(4096) {
-            Ok(bytes) => {
-                if bytes.is_empty() {
-                    break;
+        let body_fut = async {
+            if let Some(mut body_tx) = body_tx {
+                let payload = payload.expect("payload is present when a body stream is created");
+                let remaining = body_tx.write_all(payload).await;
+                if !remaining.is_empty() {
+                    log::warn!(
+                        "send_request: write body failed: {} bytes unwritten",
+                        remaining.len()
+                    );
+                    drop(body_tx);
+                    drop(trailers_tx);
+                    return Err(format!(
+                        "write body failed: {} bytes unwritten",
+                        remaining.len()
+                    ));
                 }
-                response_data.extend_from_slice(&bytes);
+                drop(body_tx);
+                drop(trailers_tx);
+            } else {
+                drop(trailers_tx);
             }
-            Err(StreamError::Closed) => break,
+            Ok::<(), String>(())
+        };
+
+        log::trace!("send_request: calling wasi:http/client.send ...");
+        let (response, body_result) = futures::join!(client::send(request), body_fut);
+        body_result?;
+        let response = response.map_err(|e| {
+            log::warn!("send_request: http error code: {e:?}");
+            format!("http error code: {e:?}")
+        })?;
+        log::trace!("send_request: got response");
+
+        let status = response.get_status_code();
+        let (res_tx, res_rx) = wit_future::new(|| Ok(()));
+        drop(res_tx);
+        let (body_rx, trailers_rx) = Response::consume_body(response, res_rx);
+        let response_data = body_rx.collect().await;
+        match trailers_rx.await {
+            Ok(_) => {}
             Err(e) => {
-                log::warn!("send_request: read response stream failed: {e:?}");
-                return Err(format!("read response stream failed: {e:?}"));
+                log::warn!("send_request: response body failed: {e:?}");
+                return Err(format!("response body failed: {e:?}"));
             }
         }
-    }
+        Ok::<_, String>((status, response_data))
+    })?;
 
+    log::debug!("send_request: recv status code: {status}");
     log::debug!(
         "send_request: response content length: {} Bytes",
         response_data.len()
